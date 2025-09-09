@@ -1,0 +1,19 @@
+[package]
+name = "fastfractalclock"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arrayvec = { version = "0.7.6", features = ["serde"] }
+chrono = "0.4.41"
+const_format = "0.2.34"
+eframe = { version = "0.32.2", features = ["persistence"] }
+glfw = "0.51.0"
+glow = "0.16.0"
+parking_lot = "0.12.4"
+ron = "0.11.0"
+serde = { version = "1.0.219", features = ["derive"] }
+thiserror = "2.0.16"
+winit = "0.30.12"
+# cl3 = "0.13.0"
+# opencl3 = "0.12.0"
