@@ -1,34 +1,51 @@
 use std::{
     f32::consts::TAU,
     ops::{Deref, DerefMut},
+    ptr::NonNull,
     sync::Arc,
 };
 
 use arrayvec::ArrayVec;
 use eframe::{
-    NativeOptions,
     egui::{
-        Align, Color32, ComboBox, DragValue, FontSelection, Frame, Grid, Id, LayerId, Layout,
-        PaintCallback, Rect, Response, Rgba, ScrollArea, Sense, Shape, SidePanel, Slider,
-        SliderClamping, Stroke, StrokeKind, TextWrapMode, Ui, UiBuilder, ViewportBuilder, Widget,
-        WidgetText, pos2, remap, remap_clamp, vec2,
+        self, Align, CentralPanel, Checkbox, Color32, ComboBox, DragValue, FontSelection, Frame,
+        Grid, Id, LayerId, Layout, PaintCallback, Rect, Response, Rgba, ScrollArea, Sense, Shape,
+        SidePanel, Slider, SliderClamping, Stroke, StrokeKind, TextWrapMode, Ui, UiBuilder,
+        ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, Widget, WidgetText,
+        WindowLevel, pos2, remap, remap_clamp, vec2,
     },
     egui_glow,
     epaint::{PathShape, PathStroke},
 };
 use glow::HasContext;
 use parking_lot::{Mutex, RwLock};
+use raw_window_handle::{
+    HasDisplayHandle, HasRawDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+};
 use serde::{Deserialize, Serialize};
 
+const CARGO_PKG_NAME: &str = std::env!("CARGO_PKG_NAME");
+
 fn main() -> eframe::Result {
-    let opts = NativeOptions {
+    #[cfg(unix)]
+    {
+        fn sigusr1_handler(_signal: libc::c_int) {
+            *OPEN_SETTINGS_POPOUT.lock() = true;
+        }
+        let handler = sigusr1_handler as *const fn(libc::c_int);
+        unsafe {
+            libc::signal(libc::SIGUSR1, handler as libc::sighandler_t);
+        }
+    }
+
+    let opts = eframe::NativeOptions {
         vsync: true,
-        viewport: ViewportBuilder::default().with_transparent(true),
+        viewport: eframe::egui::ViewportBuilder::default().with_transparent(true),
         ..Default::default()
     };
 
     eframe::run_native(
-        "fastfractalclock",
+        CARGO_PKG_NAME,
         opts,
         Box::new(|cc| {
             App::create(cc)
@@ -47,14 +64,46 @@ enum AppCreationError {
     ClockRenderer(#[from] ClockRendererCreationError),
 }
 
+static OPEN_SETTINGS_POPOUT: Mutex<bool> = Mutex::new(false);
+
+#[derive(Clone, Copy)]
+enum WindowLoweringState {
+    NotLowered,
+    LoweringStep1,
+    Lowered,
+}
+
 struct App {
     _clock: Arc<Mutex<ClockRenderer>>, // I may need this later...
     settings: Arc<RwLock<AppSettings>>,
+    settings_viewport_id: ViewportId,
+    settings_last_embedded_rect: Option<Rect>,
+    window_lowering: WindowLoweringState,
     render_callback: Arc<egui_glow::CallbackFn>,
 }
+
+#[derive(Serialize, Deserialize)]
+struct AppSettings {
+    background: Rgba,
+    hands: ArrayVec<ClockHand, MAX_HAND_COUNT>,
+    hand_angle_offset: f32,
+
+    #[serde(default)]
+    settings_popout: bool,
+
+    #[serde(default)]
+    settings_popout_open: bool,
+
+    #[serde(default)]
+    maximized_bottom_most: bool,
+
+    scale: f32,
+    clock: ClockRendererSettings,
+}
+
 impl App {
     fn create(cc: &eframe::CreationContext<'_>) -> Result<Self, AppCreationError> {
-        let gl = cc.gl.clone().ok_or(AppCreationError::NoOpenGL)?;
+        let gl = cc.gl.as_ref().ok_or(AppCreationError::NoOpenGL)?;
 
         let clock = Arc::new(Mutex::new(ClockRenderer::create(gl)?));
 
@@ -85,6 +134,9 @@ impl App {
                         color: Rgba::from_rgb(1.0, 0.37532473, 0.0),
                     },
                 ]),
+                settings_popout: false,
+                maximized_bottom_most: false,
+                settings_popout_open: true,
                 background: Rgba::BLACK,
                 clock: ClockRendererSettings {
                     center_color: [1.0, 1.0, 1.0, 1.0],
@@ -108,258 +160,320 @@ impl App {
 
         let hand_buf = Mutex::new(Vec::new());
 
-        let render_callback =
-            Arc::new(eframe::egui_glow::CallbackFn::new(move |info, _painter| {
-                let woh = info.viewport.width() / info.viewport.height();
-                let settings = clock_settings_clone.read();
+        let render_callback = Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+            let woh = info.viewport.width() / info.viewport.height();
+            let settings = clock_settings_clone.read();
 
-                let mut time_sec_opt = None;
+            let mut time_sec_opt = None;
 
-                let mut time_sec = || -> f64 {
-                    if let Some(sec) = time_sec_opt {
-                        return sec;
+            let mut time_sec = || -> f64 {
+                if let Some(sec) = time_sec_opt {
+                    return sec;
+                }
+
+                let time = chrono::Local::now();
+                let time_sec =
+                    time.timestamp() as f64 + time.timestamp_subsec_micros() as f64 / 1_000_000.0;
+
+                time_sec_opt = Some(time_sec);
+                time_sec
+            };
+
+            let mut new_buf = Vec::new();
+
+            let mut hand_buf_lock = hand_buf.try_lock();
+            let hand_buf = hand_buf_lock.as_deref_mut().unwrap_or(&mut new_buf);
+
+            hand_buf.clear();
+            hand_buf.extend(settings.hands.iter().map(|h| {
+                let angle = match &h.ty {
+                    ClockHandType::Fixed => 0.0,
+                    ClockHandType::Second => (time_sec() % 60.0 / 60.0) as f32 * TAU,
+                    ClockHandType::Minute => (time_sec() / 60.0 % 60.0 / 60.0) as f32 * TAU,
+                    ClockHandType::Hour12 => (time_sec() / 3600.0 % 12.0 / 12.0) as f32 * TAU,
+                    ClockHandType::Hour24 => (time_sec() / 3600.0 % 24.0 / 24.0) as f32 * TAU,
+                    ClockHandType::ManualTime { interval_sec } => {
+                        (time_sec() / interval_sec).fract() as f32 * TAU
                     }
-
-                    let time = chrono::Local::now();
-                    let time_sec = time.timestamp() as f64
-                        + time.timestamp_subsec_micros() as f64 / 1_000_000.0;
-
-                    time_sec_opt = Some(time_sec);
-                    time_sec
                 };
 
-                let mut new_buf = Vec::new();
+                let color = h.color.to_array();
+                let color = [
+                    ecolor::gamma_from_linear(color[0]),
+                    ecolor::gamma_from_linear(color[1]),
+                    ecolor::gamma_from_linear(color[2]),
+                    color[3],
+                ];
 
-                let mut hand_buf_lock = hand_buf.try_lock();
-                let hand_buf = hand_buf_lock.as_deref_mut().unwrap_or(&mut new_buf);
-
-                hand_buf.clear();
-                hand_buf.extend(settings.hands.iter().map(|h| {
-                    let angle = match &h.ty {
-                        ClockHandType::Fixed => 0.0,
-                        ClockHandType::Second => (time_sec() % 60.0 / 60.0) as f32 * TAU,
-                        ClockHandType::Minute => (time_sec() / 60.0 % 60.0 / 60.0) as f32 * TAU,
-                        ClockHandType::Hour12 => (time_sec() / 3600.0 % 12.0 / 12.0) as f32 * TAU,
-                        ClockHandType::Hour24 => (time_sec() / 3600.0 % 24.0 / 24.0) as f32 * TAU,
-                        ClockHandType::ManualTime { interval_sec } => {
-                            (time_sec() / interval_sec).fract() as f32 * TAU
-                        }
-                    };
-
-                    ClockHandData {
-                        angle: angle + h.angle_offset + settings.hand_angle_offset,
-                        length: h.length,
-                        color: Vec4(h.color.to_array()),
-                    }
-                }));
-
-                clock_clone.lock().render(&settings.clock, hand_buf, settings.scale, woh);
+                ClockHandData {
+                    angle: angle + h.angle_offset + settings.hand_angle_offset,
+                    length: h.length,
+                    color: Vec4(color),
+                }
             }));
+
+            clock_clone
+                .lock()
+                .render(painter.gl(), &settings.clock, hand_buf, settings.scale, woh);
+        }));
 
         Ok(Self {
             _clock: clock,
             settings: clock_settings,
+            settings_last_embedded_rect: None,
+            settings_viewport_id: ViewportId::from_hash_of("settings_vp"),
+            window_lowering: WindowLoweringState::NotLowered,
             render_callback,
         })
     }
-}
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint();
+    fn settings_ui(settings: &mut AppSettings, ui: &mut Ui) {
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_width(f32::INFINITY)
+            .show(ui, |ui| {
+                let verts = 1
+                    + (1..=settings.clock.iterations)
+                        .map(|r| settings.hands.len().pow(r as u32))
+                        .sum::<usize>();
 
-        let mut settings = self.settings.write();
+                let max_outputs = settings.hands.len().pow(settings.clock.iterations as u32);
 
-        SidePanel::right("settings").show(ctx, |ui| {
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .max_width(f32::INFINITY)
-                .show(ui, |ui| {
-                    let settings = settings.deref_mut();
+                let hands_buffer_size = size_of::<ClockHandData>() * MAX_HAND_COUNT;
+                let io_buffers_size = size_of::<ClockHandFractData>() * max_outputs * 2;
+                let verts_buffer_size = size_of::<Vertex>() * verts;
+                let index_buffer_size = size_of::<[u32; 2]>() * (verts - 1);
 
-                    let verts = 1
-                        + (1..=settings.clock.iterations)
-                            .map(|r| settings.hands.len().pow(r as u32))
-                            .sum::<usize>();
+                let total_buffers_size =
+                    hands_buffer_size + io_buffers_size + verts_buffer_size + index_buffer_size;
 
-                    let max_outputs = settings.hands.len().pow(settings.clock.iterations as u32);
+                let total_buffers_size_mb = total_buffers_size as f32 / (1024.0 * 1024.0);
 
-                    let hands_buffer_size = size_of::<ClockHandData>() * MAX_HAND_COUNT;
-                    let io_buffers_size = size_of::<ClockHandFractData>() * max_outputs * 2;
-                    let verts_buffer_size = size_of::<Vertex>() * verts;
-                    let index_buffer_size = size_of::<[u32; 2]>() * (verts - 1);
+                ui.label(format!("vertices: {verts}"));
+                ui.label(format!("vram: ~{total_buffers_size_mb:.02}mb"));
 
-                    let total_buffers_size =
-                        hands_buffer_size + io_buffers_size + verts_buffer_size + index_buffer_size;
+                Grid::new("settings_grid").num_columns(2).show(ui, |ui| {
+                    ui.label("Iterations");
+                    DragValue::new(&mut settings.clock.iterations)
+                        .range(0..=usize::MAX)
+                        .speed(0.1)
+                        .ui(ui);
+                    ui.end_row();
 
-                    let total_buffers_size_mb = total_buffers_size as f32 / (1024.0 * 1024.0);
+                    ui.label("Background");
 
-                    ui.label(format!("vertices: {verts}"));
-                    ui.label(format!("vram: ~{total_buffers_size_mb:.02}mb"));
+                    eframe::egui::widgets::color_picker::color_edit_button_rgba(
+                        ui,
+                        &mut settings.background,
+                        eframe::egui::color_picker::Alpha::OnlyBlend,
+                    );
+                    ui.end_row();
 
-                    Grid::new("settings_grid").num_columns(2).show(ui, |ui| {
-                        ui.label("Iterations");
-                        DragValue::new(&mut settings.clock.iterations)
-                            .range(0..=usize::MAX)
-                            .speed(0.1)
-                            .ui(ui);
-                        ui.end_row();
+                    ui.label("Center color");
 
-                        ui.label("Background");
+                    let center_color = settings.clock.center_color;
+                    let mut center_color = [
+                        ecolor::linear_from_gamma(center_color[0]),
+                        ecolor::linear_from_gamma(center_color[1]),
+                        ecolor::linear_from_gamma(center_color[2]),
+                        center_color[3],
+                    ];
 
-                        eframe::egui::widgets::color_picker::color_edit_button_rgba(
-                            ui,
-                            &mut settings.background,
-                            eframe::egui::color_picker::Alpha::OnlyBlend,
+                    ui.color_edit_button_rgba_unmultiplied(&mut center_color);
+                    let center_color = [
+                        ecolor::gamma_from_linear(center_color[0]),
+                        ecolor::gamma_from_linear(center_color[1]),
+                        ecolor::gamma_from_linear(center_color[2]),
+                        center_color[3],
+                    ];
+                    settings.clock.center_color = center_color;
+
+                    ui.end_row();
+
+                    ui.label("Angle offset");
+                    ui.drag_angle_tau(&mut settings.hand_angle_offset);
+                    ui.end_row();
+
+                    ui.label("Scale");
+                    Slider::new(&mut settings.scale, 0.0..=2.0)
+                        .clamping(SliderClamping::Never)
+                        .ui(ui);
+                    ui.end_row();
+
+                    if !ui.ctx().embed_viewports() {
+                        ui.label("Pop-out settings");
+                        ui.add_enabled(
+                            !settings.settings_popout || !settings.maximized_bottom_most,
+                            Checkbox::new(&mut settings.settings_popout, ""),
                         );
                         ui.end_row();
 
-                        ui.label("Center color");
-                        ui.color_edit_button_rgba_unmultiplied(&mut settings.clock.center_color);
+                        ui.label("Bring to background");
+                        ui.add_enabled(
+                            settings.settings_popout,
+                            Checkbox::new(&mut settings.maximized_bottom_most, ""),
+                        );
                         ui.end_row();
+                    }
+                });
 
-                        ui.label("Angle offset");
-                        ui.drag_angle_tau(&mut settings.hand_angle_offset);
-                        ui.end_row();
-
-                        ui.label("Scale");
-                        Slider::new(&mut settings.scale, 0.0..=2.0).clamping(SliderClamping::Never).ui(ui);
-                        ui.end_row();
-                    });
-
+                #[cfg(unix)]
+                if !ui.ctx().embed_viewports() {
                     ui.horizontal_wrapped(|ui| {
-                        let iterations = settings.clock.iterations;
-                        let length_slope = settings.clock.length_slope;
-                        let length_start = settings.clock.length_start;
-                        let length_finish = settings.clock.length_finish;
+                        ui.style_mut().spacing.item_spacing = vec2(0.0, 0.0);
+                        use eframe::egui::{FontId, RichText, TextStyle};
 
-                        let length_iter = (0..iterations).map(|i| {
-                            let t = if iterations <= 1 {
-                                0.0
-                            } else {
-                                i as f32 / (iterations - 1) as f32
-                            };
-                            blender(length_slope, length_start, length_finish, t)
+                        let small = TextStyle::Small.resolve(ui.style());
+                        let small_mono = FontId::new(small.size, egui::FontFamily::Monospace);
+
+                        ui.label(RichText::new("Note: send ").font(small.clone()));
+                        ui.label(RichText::new("SIGUSR1").code().font(small_mono.clone()));
+                        ui.label(
+                            RichText::new(
+                                " (10) to the process to open the settings menu when it's closed",
+                            )
+                            .font(small.clone()),
+                        );
+                        ui.label(RichText::new("\nFor example, with ").font(small));
+                        ui.label(
+                            RichText::new(format!("killall -10 {}", unix_process_name()))
+                                .code()
+                                .font(small_mono),
+                        );
+                    });
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    let iterations = settings.clock.iterations;
+                    let length_slope = settings.clock.length_slope;
+                    let length_start = settings.clock.length_start;
+                    let length_finish = settings.clock.length_finish;
+
+                    let length_iter = (0..iterations).map(|i| {
+                        let t = if iterations <= 1 {
+                            0.0
+                        } else {
+                            i as f32 / (iterations - 1) as f32
+                        };
+                        blender(length_slope, length_start, length_finish, t)
+                    });
+
+                    let total_length = length_iter.clone().sum::<f32>();
+
+                    let mut acc = 0.0;
+
+                    let mut t_iter = length_iter
+                        .clone()
+                        .map(|l| {
+                            let res = acc / total_length;
+                            acc += l;
+                            res
+                        })
+                        .chain(Some(1.0));
+
+                    blender_curve_plot(
+                        ui,
+                        "length_plot".into(),
+                        "Length slope".into(),
+                        "Shorter".into(),
+                        "Longer".into(),
+                        &mut settings.clock.length_slope,
+                        &mut settings.clock.length_start,
+                        &mut settings.clock.length_finish,
+                        &mut t_iter,
+                    );
+
+                    ui.add_space(10.0);
+
+                    acc = 0.0;
+
+                    let mut t_iter = length_iter
+                        .clone()
+                        .map(|l| {
+                            let res = acc / total_length;
+                            acc += l;
+                            res
+                        })
+                        .chain(Some(1.0));
+
+                    blender_curve_plot(
+                        ui,
+                        "color_plot".into(),
+                        "Color slope".into(),
+                        "Hand".into(),
+                        "Cumulative".into(),
+                        &mut settings.clock.color_slope,
+                        &mut settings.clock.color_start,
+                        &mut settings.clock.color_finish,
+                        &mut t_iter,
+                    );
+
+                    ui.add_space(10.0);
+
+                    acc = 0.0;
+
+                    let mut t_iter = length_iter
+                        .map(|l| {
+                            let res = acc / total_length;
+                            acc += l;
+                            res
+                        })
+                        .chain(Some(1.0));
+
+                    blender_curve_plot(
+                        ui,
+                        "alpha_plot".into(),
+                        "Alpha slope".into(),
+                        "Transparent".into(),
+                        "Opaque".into(),
+                        &mut settings.clock.alpha_slope,
+                        &mut settings.clock.alpha_start,
+                        &mut settings.clock.alpha_finish,
+                        &mut t_iter,
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Hands");
+
+                    if settings.hands.remaining_capacity() > 0 && ui.button("+").clicked() {
+                        settings.hands.push(ClockHand {
+                            ty: ClockHandType::Second,
+                            angle_offset: 0.0,
+                            length: 1.0,
+                            color: Rgba::WHITE,
                         });
+                    }
+                });
 
-                        let total_length = length_iter.clone().sum::<f32>();
+                let mut remove_hand = None;
 
-                        let mut acc = 0.0;
+                let max_rect = ui.max_rect();
 
-                        let mut t_iter = length_iter
-                            .clone()
-                            .map(|l| {
-                                let res = acc / total_length;
-                                acc += l;
-                                res
-                            })
-                            .chain(Some(1.0));
+                Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.with_layout(
+                        Layout::left_to_right(Align::Min).with_main_wrap(true),
+                        |ui| {
+                            for (i, hand) in settings.hands.iter_mut().enumerate() {
+                                let size_memory_id = Id::new(("hand_ui_size_mem", i));
+                                let size = ui
+                                    .data(|data| data.get_temp(size_memory_id).unwrap_or_default());
 
-                        blender_curve_plot(
-                            ui,
-                            "length_plot".into(),
-                            "Length slope".into(),
-                            "Shorter".into(),
-                            "Longer".into(),
-                            &mut settings.clock.length_slope,
-                            &mut settings.clock.length_start,
-                            &mut settings.clock.length_finish,
-                            &mut t_iter,
-                        );
+                                let hand_ui_rect = ui.allocate_at_least(size, Sense::empty()).0;
+                                let hand_ui_rect = Rect::from_min_size(
+                                    hand_ui_rect.left_top(),
+                                    max_rect.size()
+                                        - (max_rect.left_top() - hand_ui_rect.left_top()),
+                                );
+                                let mut hand_ui = ui.new_child(
+                                    UiBuilder::new()
+                                        .layout(Layout::top_down(Align::Min))
+                                        .max_rect(hand_ui_rect),
+                                );
 
-                        ui.add_space(10.0);
-
-                        acc = 0.0;
-
-                        let mut t_iter = length_iter
-                            .clone()
-                            .map(|l| {
-                                let res = acc / total_length;
-                                acc += l;
-                                res
-                            })
-                            .chain(Some(1.0));
-
-                        blender_curve_plot(
-                            ui,
-                            "color_plot".into(),
-                            "Color slope".into(),
-                            "Hand".into(),
-                            "Cumulative".into(),
-                            &mut settings.clock.color_slope,
-                            &mut settings.clock.color_start,
-                            &mut settings.clock.color_finish,
-                            &mut t_iter,
-                        );
-
-                        ui.add_space(10.0);
-
-                        acc = 0.0;
-
-                        let mut t_iter = length_iter
-                            .map(|l| {
-                                let res = acc / total_length;
-                                acc += l;
-                                res
-                            })
-                            .chain(Some(1.0));
-
-                        blender_curve_plot(
-                            ui,
-                            "alpha_plot".into(),
-                            "Alpha slope".into(),
-                            "Transparent".into(),
-                            "Opaque".into(),
-                            &mut settings.clock.alpha_slope,
-                            &mut settings.clock.alpha_start,
-                            &mut settings.clock.alpha_finish,
-                            &mut t_iter,
-                        );
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Hands");
-
-                        if settings.hands.remaining_capacity() > 0
-                            && ui.button("+").clicked() {
-                                settings.hands.push(ClockHand {
-                                    ty: ClockHandType::Second,
-                                    angle_offset: 0.0,
-                                    length: 1.0,
-                                    color: Rgba::WHITE,
-                                });
-                            }
-                    });
-
-                    let mut remove_hand = None;
-
-                    let max_rect = ui.max_rect();
-
-                    Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.with_layout(
-                            Layout::left_to_right(Align::Min).with_main_wrap(true),
-                            |ui| {
-                                for (i, hand) in settings.hands.iter_mut().enumerate() {
-                                    let size_memory_id = Id::new(("hand_ui_size_mem", i));
-                                    let size = ui.data(|data| {
-                                        data.get_temp(size_memory_id).unwrap_or_default()
-                                    });
-
-                                    let hand_ui_rect = ui.allocate_at_least(size, Sense::empty()).0;
-                                    let hand_ui_rect = Rect::from_min_size(
-                                        hand_ui_rect.left_top(),
-                                        max_rect.size()
-                                            - (max_rect.left_top() - hand_ui_rect.left_top()),
-                                    );
-                                    let mut hand_ui = ui.new_child(
-                                        UiBuilder::new()
-                                            .layout(Layout::top_down(Align::Min))
-                                            .max_rect(hand_ui_rect),
-                                    );
-
-                                    Frame::group(ui.style()).show(&mut hand_ui, |ui| {
-                                        Grid::new(("hands", i)).num_columns(2).show(ui, |ui| {
+                                Frame::group(ui.style()).show(&mut hand_ui, |ui| {
+                                    Grid::new(("hands", i)).num_columns(2).show(ui, |ui| {
                                         ui.label("Type");
                                         ComboBox::from_id_salt(("hands_type", i))
                                             .selected_text(hand.ty.id().name())
@@ -419,25 +533,203 @@ impl eframe::App for App {
                                             remove_hand = Some(i);
                                         }
                                     });
-                                    });
+                                });
 
-                                    let min_size = hand_ui.min_size();
+                                let min_size = hand_ui.min_size();
 
-                                    ui.data_mut(|data| {
-                                        *data.get_temp_mut_or_default(size_memory_id) = min_size
-                                    });
-                                }
-                            },
-                        );
-                    });
-
-                    if let Some(remove) = remove_hand {
-                        settings.hands.remove(remove);
-                    }
+                                ui.data_mut(|data| {
+                                    *data.get_temp_mut_or_default(size_memory_id) = min_size
+                                });
+                            }
+                        },
+                    );
                 });
-        });
 
+                if let Some(remove) = remove_hand {
+                    settings.hands.remove(remove);
+                }
+            });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &eframe::egui::Context, frame: &mut eframe::Frame) {
+        ctx.request_repaint();
+
+        let settings = self.settings.read();
+        let settings_popout = settings.settings_popout;
+        let settings_popout_open = settings.settings_popout_open;
+        let maximized_bottom_most = settings.maximized_bottom_most;
         drop(settings);
+        if settings_popout && !ctx.embed_viewports() {
+            if settings_popout_open {
+                let mut viewport = ViewportBuilder::default().with_title("Fractal clock settings");
+                'pos_size: {
+                    let Some(rect) = self.settings_last_embedded_rect else {
+                        break 'pos_size;
+                    };
+                    let Some(outer_pos) = ctx.viewport(|v| {
+                        let info = v.input.viewport();
+
+                        let outer_pos = info.outer_rect?.left_top();
+
+                        Some(outer_pos)
+                    }) else {
+                        break 'pos_size;
+                    };
+
+                    viewport.position = Some(outer_pos + rect.left_top().to_vec2());
+                    viewport.inner_size = Some(rect.size());
+                }
+                let settings_clone = self.settings.clone();
+                let settings_ui_cb = move |ctx: &egui::Context, _class: ViewportClass| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        Self::settings_ui(settings_clone.write().deref_mut(), ui);
+                    });
+                };
+                ctx.show_viewport_deferred(self.settings_viewport_id, viewport, settings_ui_cb);
+                let settings_popout_open = !ctx.viewport_for(self.settings_viewport_id, |v| {
+                    v.input.viewport().close_requested()
+                });
+                self.settings.write().settings_popout_open = settings_popout_open;
+            } else if std::mem::take(OPEN_SETTINGS_POPOUT.lock().deref_mut()) {
+                self.settings.write().settings_popout_open = true;
+            }
+            self.settings_last_embedded_rect = None;
+        } else {
+            let res = SidePanel::right("settings").show(ctx, |ui| {
+                let mut settings = self.settings.write();
+                settings.settings_popout_open = true;
+                Self::settings_ui(&mut settings, ui);
+            });
+            self.settings_last_embedded_rect = Some(res.response.rect);
+        }
+
+        let x11_display_window =
+            || -> Option<(x11_dl::xlib::Xlib, NonNull<x11_dl::xlib::Display>, u64)> {
+                let Ok(display) = frame.display_handle() else {
+                    return None;
+                };
+
+                let Ok(window) = frame.window_handle() else {
+                    return None;
+                };
+
+                let (RawDisplayHandle::Xlib(display), RawWindowHandle::Xlib(window)) =
+                    (display.as_raw(), window.as_raw())
+                else {
+                    return None;
+                };
+
+                let display = display.display?;
+
+                let Ok(xlib) = x11_dl::xlib::Xlib::open() else {
+                    return None;
+                };
+
+                let display = display.cast();
+
+                Some((xlib, display, window.window))
+            };
+
+        let set_sticky_and_taskbar = |value: bool| {
+            let Some((xlib, display, window)) = x11_display_window() else {
+                return;
+            };
+
+            let display = display.as_ptr();
+
+            let wm_state_atom =
+                unsafe { (xlib.XInternAtom)(display, c"_NET_WM_STATE".as_ptr(), 0) };
+
+            let wm_state_sticky_atom =
+                unsafe { (xlib.XInternAtom)(display, c"_NET_WM_STATE_STICKY".as_ptr(), 0) };
+            let wm_state_skip_taskbar_atom =
+                unsafe { (xlib.XInternAtom)(display, c"_NET_WM_STATE_SKIP_TASKBAR".as_ptr(), 0) };
+
+            let root = unsafe { (xlib.XDefaultRootWindow)(display) };
+
+            let action = if value {
+                1 // _NET_WM_STATE_ADD
+            } else {
+                0 // _NET_WM_STATE_REMOVE
+            };
+
+            let mut event = x11_dl::xlib::XClientMessageEvent {
+                type_: x11_dl::xlib::ClientMessage,
+                serial: 0,
+                send_event: 1,
+                display,
+                window,
+                message_type: wm_state_atom,
+                format: 32,
+                data: [
+                    action,
+                    wm_state_sticky_atom,
+                    wm_state_skip_taskbar_atom,
+                    0,
+                    0,
+                ]
+                .into(),
+            };
+
+            let mask =
+                x11_dl::xlib::SubstructureRedirectMask | x11_dl::xlib::SubstructureNotifyMask;
+
+            unsafe { (xlib.XSendEvent)(display, root, 0, mask, &raw mut event as *mut _) };
+
+            if maximized_bottom_most {
+                unsafe { (xlib.XLowerWindow)(display, window) };
+            }
+
+            unsafe { (xlib.XFlush)(display) };
+        };
+
+        match (maximized_bottom_most, self.window_lowering) {
+            (false, WindowLoweringState::NotLowered) | (true, WindowLoweringState::Lowered) => {}
+
+            (true, WindowLoweringState::NotLowered) => {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnBottom));
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(true));
+
+                
+                self.window_lowering = WindowLoweringState::LoweringStep1;
+            }
+            (true, WindowLoweringState::LoweringStep1) => {
+                let maximized_rect = ctx.viewport(|v| {
+                    let info = v.input.viewport();
+                    info.maximized
+                        .ok_or(())
+                        .and_then(|v| v.then_some(info.outer_rect.ok_or(())).transpose())
+                });
+
+                match maximized_rect {
+                    Ok(None) => {}
+                    Ok(Some(rect)) => {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(rect.size()));
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(rect.left_top()));
+                        set_sticky_and_taskbar(true);
+                        self.window_lowering = WindowLoweringState::Lowered;
+                    }
+                    Err(()) => {
+                        eprintln!("Error querying window position");
+                        self.window_lowering = WindowLoweringState::Lowered;
+                    }
+                }
+            }
+            (false, WindowLoweringState::Lowered | WindowLoweringState::LoweringStep1) => {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(false));
+                set_sticky_and_taskbar(false);
+
+                self.window_lowering = WindowLoweringState::NotLowered;
+            }
+        }
 
         let painter = ctx.layer_painter(LayerId::background());
 
@@ -448,7 +740,13 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &eframe::egui::Visuals) -> [f32; 4] {
-        self.settings.read().background.to_array()
+        let bg = self.settings.read().background.to_array();
+        [
+            ecolor::gamma_from_linear(bg[0]),
+            ecolor::gamma_from_linear(bg[1]),
+            ecolor::gamma_from_linear(bg[2]),
+            bg[3],
+        ]
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -456,6 +754,63 @@ impl eframe::App for App {
             storage.set_string("settings", s);
         }
     }
+}
+
+#[cfg(unix)]
+fn unix_process_name() -> &'static str {
+    static CACHE: RwLock<Option<&'static str>> = RwLock::new(None);
+
+    if let Some(v) = CACHE.read().deref() {
+        return v;
+    }
+
+    let mut cache = CACHE.write();
+    if let Some(v) = cache.deref() {
+        return v;
+    }
+
+    let unix_process_name = 'get_unix_process_name: {
+        use std::{fs::File, path::Path};
+
+        let Ok(mut cmdline) = File::open("/proc/self/cmdline") else {
+            break 'get_unix_process_name CARGO_PKG_NAME.into();
+        };
+
+        let mut first_arg = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            use std::io::Read;
+
+            let Ok(read) = cmdline.read(&mut buf) else {
+                break 'get_unix_process_name CARGO_PKG_NAME.into();
+            };
+
+            if read == 0 {
+                break;
+            }
+
+            let buf = &buf[..read];
+            let zero = buf.iter().position(|&v| v == 0);
+
+            match zero {
+                None => first_arg.extend_from_slice(buf),
+                Some(zero) => {
+                    first_arg.extend_from_slice(&buf[..zero]);
+                    break;
+                }
+            }
+        }
+        let utf8 = String::from_utf8_lossy(&first_arg);
+        let path: &Path = utf8.deref().as_ref();
+
+        path.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| CARGO_PKG_NAME.into())
+    };
+
+    let r = Box::leak(Box::<str>::from(unix_process_name));
+    *cache = Some(r);
+    r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1086,9 +1441,11 @@ enum ClockRendererCreationError {
     #[error("Linking render program:\n{0}")]
     LinkRenderProgram(String),
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("Compute shader uniform not found: {0}")]
     ComputeUniformNotFound(&'static str),
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("Vertex shader uniform not found: {0}")]
     RenderUniformNotFound(&'static str),
 
@@ -1100,8 +1457,6 @@ enum ClockRendererCreationError {
 }
 
 struct ClockRenderer {
-    gl: Arc<glow::Context>,
-
     compute_program: glow::Program,
     render_program: glow::Program,
 
@@ -1124,7 +1479,7 @@ struct ClockRenderer {
 }
 
 impl ClockRenderer {
-    pub fn create(gl: Arc<glow::Context>) -> Result<Self, ClockRendererCreationError> {
+    pub fn create(gl: &glow::Context) -> Result<Self, ClockRendererCreationError> {
         unsafe {
             let compute_shader = gl
                 .create_shader(glow::COMPUTE_SHADER)
@@ -1200,16 +1555,19 @@ impl ClockRenderer {
                 .ok_or(ClockRendererCreationError::ComputeUniformNotFound(
                     "length_scale",
                 ))?;
+
             let compute_alpha_scale_location = gl
                 .get_uniform_location(compute_program, "alpha_scale")
                 .ok_or(ClockRendererCreationError::ComputeUniformNotFound(
                     "alpha_scale",
                 ))?;
+
             let compute_color_blend_location = gl
                 .get_uniform_location(compute_program, "color_blend")
                 .ok_or(ClockRendererCreationError::ComputeUniformNotFound(
                     "color_blend",
                 ))?;
+
             let render_aspect_ratio_location = gl
                 .get_uniform_location(render_program, "aspect_ratio")
                 .ok_or(ClockRendererCreationError::RenderUniformNotFound(
@@ -1262,7 +1620,6 @@ impl ClockRenderer {
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
 
             Ok(Self {
-                gl,
                 compute_program,
                 render_program,
                 compute_length_scale_location,
@@ -1284,13 +1641,12 @@ impl ClockRenderer {
 
     pub fn render(
         &mut self,
+        gl: &glow::Context,
         settings: &ClockRendererSettings,
         hands: &[ClockHandData],
         scale: f32,
         width_over_height: f32,
     ) {
-        let gl = self.gl.deref();
-
         let hands_len = hands.len().min(MAX_HAND_COUNT);
 
         let lines = (1..=settings.iterations)
@@ -1499,15 +1855,6 @@ impl ClockRenderer {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct AppSettings {
-    background: Rgba,
-    hands: ArrayVec<ClockHand, MAX_HAND_COUNT>,
-    hand_angle_offset: f32,
-    scale: f32,
-    clock: ClockRendererSettings,
 }
 
 #[derive(Serialize, Deserialize)]
